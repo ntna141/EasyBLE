@@ -77,7 +77,7 @@ void loop() {
 }
 ```
 
-On iOS, create one `EasyBLE` instance, pair once, then keep that instance alive. After pairing, the session reconnects automatically.
+On iOS, create one `EasyBLE` instance (it is `@Observable`, so SwiftUI views can read `ble.state`, `ble.isConnected`, `ble.isSending`, and `ble.activeChannel` directly), pair once, then keep that instance alive. After pairing, the session reconnects automatically over an encrypted, bonded link.
 
 ```swift
 import EasyBLE
@@ -85,8 +85,21 @@ import UIKit
 
 let ble = EasyBLE()
 
-ble.onConnect { print("device connected") }
-ble.onDisconnect { print("device disconnected") }
+Task {
+    for await event in ble.events {
+        switch event {
+        case .connected:
+            print("device connected")
+        case .disconnected:
+            print("device disconnected")
+        case .message(let message):
+            print(message.text ?? "\(message.data.count) bytes")
+        case .channelOpened(let channel):
+            // handle live stream
+            channel.close()
+        }
+    }
+}
 
 try await ble.pair(name: "EasyBLE-Demo", image: UIImage(named: "Accessory")!)
 ```
@@ -101,16 +114,12 @@ try await ble.unpair()
 
 ## Send a message to the device
 
-The phone sends a complete payload. The device receives it in `onReceive` if it fits in the receive buffer.
+The phone sends a complete payload and awaits the device's acceptance. Concurrent `send` calls queue automatically without colliding.
 
 ```swift
-ble.onSendResult { ok in
-    print(ok ? "device accepted" : "device rejected")
-}
-
-ble.sendText("hello")
-ble.sendImage(jpegData)
-ble.send(.text, data: Data("hello".utf8))
+try await ble.sendText("hello")
+try await ble.sendImage(jpegData)
+try await ble.send(binaryPayload) // defaults to .binary
 ```
 
 ```cpp
@@ -155,8 +164,8 @@ void loop() {
 ```
 
 ```swift
-ble.onReceive { message in
-    if message.type == .text, let text = String(data: message.data, encoding: .utf8) {
+for await event in ble.events {
+    if case .message(let message) = event, let text = message.text {
         print(text)
     }
 }
@@ -259,31 +268,31 @@ void onClosed(bool acked) {
 EasyBLE.channel().onClosed(onClosed);
 ```
 
-On iOS the offer arrives as `EasyBLEIncomingChannel`. Accept it, then consume `bytes` or `events`.
+On iOS the offer arrives on `ble.events` as `.channelOpened(EasyBLEIncomingChannel)`. `accept()` subscribes before enabling the stream so early packets are never missed; `acceptAudio()` decodes IMA ADPCM streams directly to 16-bit PCM (filling `.gap` with silence).
 
 ```swift
-ble.onChannelOpen { channel in
-    guard channel.descriptor == Data([1, 16, 0]) else {
-        channel.close()
-        return
-    }
-    channel.accept()
+for await event in ble.events {
+    guard case .channelOpened(let channel) = event else { continue }
 
-    Task {
-        for await event in channel.events {
+    if let pcmStream = channel.acceptAudio() {
+        for await samples in pcmStream {
+            handlePCM(samples)
+        }
+    } else {
+        for await event in channel.accept() {
             switch event {
             case .data(let data):
                 handle(data)
             case .gap(let dropped):
                 print("dropped \(dropped) bytes")
             case .ended:
-                return
+                break
             }
         }
     }
 }
 
-ble.requestChannel()
+try ble.requestChannel()
 ```
 
 `channel.bytes` yields only `.data` payloads. `close()` declines an offer or tells the device to stop an accepted channel. When the device ends the channel, the library acknowledges it automatically before `.ended` is delivered. Each `events` / `bytes` stream buffers at most `EasyBLEIncomingChannel.bufferedEventLimit` (256) events and drops the oldest when the consumer falls behind.
@@ -309,6 +318,7 @@ EasyBLE.sendText(text);
 EasyBLE.isSending();
 EasyBLE.isConnected();
 EasyBLE.setLowPower(enabled);        // longer connection interval + slave latency; disable before streaming
+EasyBLE.clearBonds();                // remove stored BLE bonds
 
 EasyBLEChannel& ch = EasyBLE.channel();
 ch.onEnabled(handler);               // void(bool)
@@ -324,7 +334,7 @@ ch.droppedBytes();
 ```
 
 ```cpp
-enum class EasyBLEMessageType : uint8_t { Text = 0x01, Image = 0x02 };
+enum class EasyBLEMessageType : uint8_t { Text = 0x01, Image = 0x02, Binary = 0x03 };
 
 struct EasyBLEMessage {
   EasyBLEMessageType type;
@@ -346,51 +356,86 @@ struct EasyBLEStreamEvent {
 ## Swift API
 
 ```swift
-let ble = EasyBLE()
+let ble = EasyBLE() // @Observable
 
 try await ble.pair(name:image:)
 try await ble.unpair()
 
-ble.sendText("hello")
-ble.sendImage(data)
-ble.send(.text, data: data)
+try await ble.sendText("hello")
+try await ble.sendImage(data)
+try await ble.send(data, type: .binary)
+
+ble.state         // .unpaired, .disconnected, .connecting, .connected
 ble.isConnected
 ble.isSending
+ble.activeChannel
 
-ble.onReceive { (EasyBLEMessage) in }
-ble.onConnect { }
-ble.onDisconnect { }
-ble.onSendResult { (Bool) in }
-ble.onChannelOpen { (EasyBLEIncomingChannel) in }
+for await event in ble.events { ... }
 
-ble.requestChannel()
+try ble.requestChannel()
 ```
 
 ```swift
 public enum EasyBLEMessageType: UInt8, Sendable {
     case text = 0x01
     case image = 0x02
+    case binary = 0x03
 }
 
-public struct EasyBLEMessage: Sendable {
+public struct EasyBLEMessage: Sendable, Equatable {
     public var type: EasyBLEMessageType
     public var data: Data
+    public var text: String? { get }
 }
 
-public enum EasyBLEChannelEvent: Sendable {
+public enum EasyBLEState: Sendable, Equatable {
+    case unpaired
+    case disconnected
+    case connecting
+    case connected
+}
+
+public enum EasyBLEError: Error, Sendable, Equatable {
+    case notConnected
+    case invalidPayload
+    case rejectedByDevice
+    case disconnected
+    case timeout
+}
+
+public enum EasyBLEEvent: Sendable {
+    case connected
+    case disconnected
+    case message(EasyBLEMessage)
+    case channelOpened(EasyBLEIncomingChannel)
+}
+
+public enum EasyBLEChannelEvent: Sendable, Equatable {
     case data(Data)
     case gap(droppedBytes: Int)
     case ended
 }
 
+public struct EasyBLEAudioFormat: Sendable, Equatable {
+    public let codec: UInt8
+    public let channels: Int
+    public let sampleRate: Int
+    public let blockSamples: Int
+    public var blockBytes: Int { get }
+    public init?(descriptor: Data)
+}
+
+@Observable
 public final class EasyBLEIncomingChannel {
     public static let bufferedEventLimit: Int
     public let descriptor: Data
     public private(set) var isAccepted: Bool
     public private(set) var isEnded: Bool
+    public var audioFormat: EasyBLEAudioFormat? { get }
     public var events: AsyncStream<EasyBLEChannelEvent> { get }
     public var bytes: AsyncStream<Data> { get }
-    public func accept()
+    @discardableResult public func accept() -> AsyncStream<EasyBLEChannelEvent>
+    public func acceptAudio() -> AsyncStream<[Int16]>?
     public func close()
 }
 ```

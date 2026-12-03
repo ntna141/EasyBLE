@@ -319,7 +319,8 @@ void EasyBLEClass::processIncoming(const uint8_t* data, size_t length) {
       case RxParseState::HeaderType: {
         const auto type = static_cast<EasyBLEMessageType>(data[offset++]);
         if (type != EasyBLEMessageType::Text &&
-            type != EasyBLEMessageType::Image) {
+            type != EasyBLEMessageType::Image &&
+            type != EasyBLEMessageType::Binary) {
           fail();
           break;
         }

@@ -7,6 +7,7 @@
 enum class EasyBLEMessageType : uint8_t {
   Text = 0x01,
   Image = 0x02,
+  Binary = 0x03,
 };
 
 struct EasyBLEMessage {

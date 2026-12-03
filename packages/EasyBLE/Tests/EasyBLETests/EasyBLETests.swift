@@ -245,3 +245,213 @@ private func dataFrame(flags: UInt8, payload: Data) -> Data {
     }
     #expect(count == EasyBLEIncomingChannel.bufferedEventLimit)
 }
+
+@Test func incomingChannelAcceptSubscribesBeforeControl() async {
+    var channel: EasyBLEIncomingChannel!
+    channel = EasyBLEIncomingChannel(descriptor: Data()) { _, enabled in
+        if enabled {
+            // Simulate a packet arriving synchronously during accept()
+            channel.deliver(.data(Data([0x42])))
+        }
+    }
+    let stream = channel.accept()
+    channel.deliver(.ended)
+    var events: [EasyBLEChannelEvent] = []
+    for await event in stream {
+        events.append(event)
+    }
+    #expect(events == [.data(Data([0x42])), .ended])
+}
+
+@Test func incomingChannelAcceptAudioDecodesAdpcmAndGaps() async {
+    // IMA ADPCM, 1 ch, 16000 Hz, 4 samples/block -> 4-byte header + 2-byte payload = 6 bytes/block
+    let descriptor = Data([0x01, 0x01, 0x80, 0x3E, 0x00, 0x00, 0x04, 0x00])
+    var controls: [Bool] = []
+    let channel = EasyBLEIncomingChannel(descriptor: descriptor) { _, enabled in
+        controls.append(enabled)
+    }
+    #expect(channel.audioFormat == EasyBLEAudioFormat(descriptor: descriptor))
+    #expect(channel.audioFormat?.sampleRate == 16_000)
+    #expect(channel.audioFormat?.blockBytes == 6)
+
+    let pcmStream = channel.acceptAudio()
+    #expect(pcmStream != nil)
+    // One silent ADPCM block (predictor=0, stepIndex=0, reserved=0, 4 zero nibbles)
+    channel.deliver(.data(Data([0x00, 0x00, 0x00, 0x00, 0x00, 0x00])))
+    // Drop 1 block -> 4 silence samples
+    channel.deliver(.gap(droppedBytes: 6))
+    channel.deliver(.ended)
+
+    var chunks: [[Int16]] = []
+    for await chunk in pcmStream! {
+        chunks.append(chunk)
+    }
+    #expect(controls == [true, false])
+    #expect(chunks.count == 2)
+    #expect(chunks[0].count == 4)
+    #expect(chunks[1] == [0, 0, 0, 0])
+}
+
+@Test func incomingChannelAcceptAudioReturnsNilForNonAudioDescriptor() {
+    let channel = EasyBLEIncomingChannel(descriptor: Data([0x99])) { _, _ in }
+    #expect(channel.audioFormat == nil)
+    #expect(channel.acceptAudio() == nil)
+    #expect(!channel.isAccepted)
+}
+
+@Test func stateMachineConnectsAndQueuesSends() {
+    var state = LinkState()
+    let id = UUID()
+
+    #expect(LinkStateMachine.reduce(state: &state, input: .accessoryAvailable(id)) == [])
+    #expect(state.connection == .disconnected)
+
+    #expect(LinkStateMachine.reduce(state: &state, input: .bluetoothStateChanged(poweredOn: true)) == [
+        .connect(id),
+    ])
+    #expect(state.connection == .connecting)
+
+    #expect(LinkStateMachine.reduce(state: &state, input: .transportConnected) == [
+        .resetParser,
+        .setTimer(.setup, EasyBLEProtocol.setupTimeout),
+    ])
+    #expect(LinkStateMachine.reduce(state: &state, input: .transportReady) == [
+        .setTimer(.setup, nil),
+        .emitConnected,
+    ])
+    #expect(state.connection == .connected)
+
+    // Enqueue two sends back to back: first goes out immediately, second queues
+    let send1 = UUID()
+    let send2 = UUID()
+    let data1 = Data("one".utf8)
+    let data2 = Data([0xAA, 0xBB])
+
+    let effects1 = LinkStateMachine.reduce(state: &state, input: .enqueueSend(id: send1, type: .text, data: data1))
+    #expect(effects1 == [
+        .setTimer(.result, EasyBLEProtocol.resultTimeout),
+        .write(EasyBLEProtocol.frame(type: .text, payload: data1, offset: 0)),
+    ])
+    #expect(state.isSending)
+
+    let effects2 = LinkStateMachine.reduce(state: &state, input: .enqueueSend(id: send2, type: .binary, data: data2))
+    #expect(effects2 == [])
+    #expect(state.sendQueue.count == 2)
+
+    // Device accepts send1 -> resolves send1 and immediately starts send2
+    let effects3 = LinkStateMachine.reduce(state: &state, input: .wireResult(1))
+    #expect(effects3 == [
+        .setTimer(.result, nil),
+        .resolveSend(send1, nil),
+        .setTimer(.result, EasyBLEProtocol.resultTimeout),
+        .write(EasyBLEProtocol.frame(type: .binary, payload: data2, offset: 0)),
+    ])
+    #expect(state.sendQueue.count == 1)
+
+    // Device rejects send2 -> resolves send2 with rejectedByDevice
+    let effects4 = LinkStateMachine.reduce(state: &state, input: .wireResult(0))
+    #expect(effects4 == [
+        .setTimer(.result, nil),
+        .resolveSend(send2, .rejectedByDevice),
+    ])
+    #expect(!state.isSending)
+}
+
+@Test func stateMachineMultiChunkSendAndTimeout() {
+    var state = LinkState()
+    let accessoryID = UUID()
+    _ = LinkStateMachine.reduce(state: &state, input: .accessoryAvailable(accessoryID))
+    _ = LinkStateMachine.reduce(state: &state, input: .bluetoothStateChanged(poweredOn: true))
+    _ = LinkStateMachine.reduce(state: &state, input: .transportReady)
+
+    let big = Data(repeating: 0x5A, count: EasyBLEProtocol.chunkPayloadSize + 10)
+    let id1 = UUID()
+    let id2 = UUID()
+
+    let first = LinkStateMachine.reduce(state: &state, input: .enqueueSend(id: id1, type: .image, data: big))
+    #expect(first == [
+        .setTimer(.result, EasyBLEProtocol.resultTimeout),
+        .write(EasyBLEProtocol.frame(type: .image, payload: big, offset: 0)),
+    ])
+    #expect(state.awaitingChunkAck)
+
+    _ = LinkStateMachine.reduce(state: &state, input: .enqueueSend(id: id2, type: .text, data: Data("next".utf8)))
+
+    let second = LinkStateMachine.reduce(state: &state, input: .wireAck)
+    #expect(second == [
+        .setTimer(.result, EasyBLEProtocol.resultTimeout),
+        .write(EasyBLEProtocol.frame(type: .image, payload: big, offset: EasyBLEProtocol.chunkPayloadSize)),
+    ])
+    #expect(!state.awaitingChunkAck)
+
+    // Timeout on id1 fails id1 with .timeout and queued id2 with .disconnected
+    let timedOut = LinkStateMachine.reduce(state: &state, input: .timerFired(.result))
+    #expect(timedOut == [
+        .setTimer(.setup, nil),
+        .setTimer(.result, nil),
+        .resetParser,
+        .resolveSend(id1, .timeout),
+        .resolveSend(id2, .disconnected),
+        .emitDisconnected,
+        .disconnect,
+    ])
+    #expect(state.connection == .disconnected)
+    #expect(!state.isSending)
+}
+
+@Test func stateMachineValidatesSendPreconditionsAndReceivesBinary() {
+    var state = LinkState()
+    let id1 = UUID()
+    #expect(LinkStateMachine.reduce(state: &state, input: .enqueueSend(id: id1, type: .text, data: Data("a".utf8))) == [
+        .resolveSend(id1, .notConnected),
+    ])
+
+    _ = LinkStateMachine.reduce(state: &state, input: .accessoryAvailable(UUID()))
+    _ = LinkStateMachine.reduce(state: &state, input: .transportReady)
+
+    let id2 = UUID()
+    #expect(LinkStateMachine.reduce(state: &state, input: .enqueueSend(id: id2, type: .binary, data: Data())) == [
+        .resolveSend(id2, .invalidPayload),
+    ])
+
+    let payload = Data([0x01, 0x02, 0x03])
+    #expect(LinkStateMachine.reduce(state: &state, input: .wireMessage(rawType: EasyBLEMessageType.binary.rawValue, data: payload)) == [
+        .write(EasyBLEProtocol.resultFrame(true)),
+        .emitMessage(EasyBLEMessage(type: .binary, data: payload)),
+    ])
+}
+
+@Test func stateMachineChannelLifecycleAndDisconnectCleanup() {
+    var state = LinkState()
+    let accessoryID = UUID()
+    _ = LinkStateMachine.reduce(state: &state, input: .accessoryAvailable(accessoryID))
+    _ = LinkStateMachine.reduce(state: &state, input: .bluetoothStateChanged(poweredOn: true))
+    _ = LinkStateMachine.reduce(state: &state, input: .transportReady)
+
+    #expect(LinkStateMachine.reduce(state: &state, input: .requestChannel) == [
+        .write(EasyBLEProtocol.controlFrame(true)),
+    ])
+
+    let descriptor = Data([1, 2, 3])
+    #expect(LinkStateMachine.reduce(state: &state, input: .wireChannelOffer(descriptor)) == [
+        .openChannel(descriptor),
+    ])
+    #expect(state.hasActiveChannel)
+
+    #expect(LinkStateMachine.reduce(state: &state, input: .channelControl(enabled: true)) == [
+        .write(EasyBLEProtocol.controlFrame(true)),
+    ])
+
+    // Disconnect ends channel and triggers reconnect
+    let disconnected = LinkStateMachine.reduce(state: &state, input: .transportDisconnected(isReconnecting: false))
+    #expect(disconnected == [
+        .setTimer(.setup, nil),
+        .setTimer(.result, nil),
+        .resetParser,
+        .endChannel,
+        .emitDisconnected,
+        .connect(accessoryID),
+    ])
+    #expect(!state.hasActiveChannel)
+    #expect(state.connection == .connecting)
+}

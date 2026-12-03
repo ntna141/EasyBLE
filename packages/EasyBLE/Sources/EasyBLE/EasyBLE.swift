@@ -1,62 +1,74 @@
 #if os(iOS)
 import AccessorySetupKit
 import CoreBluetooth
+import Observation
 import os
 import UIKit
 
 private let easyBLELog = Logger(subsystem: "EasyBLE", category: "link")
 
-public final class EasyBLE: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
-    private let session = ASAccessorySession()
-    private let parser = StreamParser()
-    private var accessory: ASAccessory?
-    private var central: CBCentralManager?
-    private var peripheral: CBPeripheral?
-    private var deviceToPhone: CBCharacteristic?
-    private var phoneToDevice: CBCharacteristic?
-    private var receiveHandler: ((EasyBLEMessage) -> Void)?
-    private var connectHandler: (() -> Void)?
-    private var disconnectHandler: (() -> Void)?
-    private var sendResultHandler: ((Bool) -> Void)?
-    private var channelOpenHandler: ((EasyBLEIncomingChannel) -> Void)?
-    private var channel: EasyBLEIncomingChannel?
-    private var sessionReady = false
-    private var outgoing = Data()
-    private var txPayload: Data?
-    private var txType = EasyBLEMessageType.text
-    private var txOffset = 0
-    private var awaitingResult = false
-    private var awaitingChunkAck = false
-    private var resultTimeout: Task<Void, Never>?
-    private var setupTimeout: Task<Void, Never>?
-    private var awaitingEncryptionCheck = false
-    private var writeInFlight = false
+@Observable
+public final class EasyBLE {
+    public private(set) var state: EasyBLEState = .unpaired
+    public private(set) var isSending = false
+    public private(set) var activeChannel: EasyBLEIncomingChannel?
 
-    public override init() {
-        super.init()
-        parser.onMessage = { [weak self] type, data in
-            self?.received(type: type, data: data)
+    public var isConnected: Bool { state == .connected }
+
+    @ObservationIgnored private var machine = LinkState()
+    @ObservationIgnored private let session = ASAccessorySession()
+    @ObservationIgnored private let parser = StreamParser()
+    @ObservationIgnored private let transport = BLETransport()
+    @ObservationIgnored private var accessory: ASAccessory?
+    @ObservationIgnored private var sendContinuations: [UUID: CheckedContinuation<Void, Error>] = [:]
+    @ObservationIgnored private var eventContinuations: [UUID: AsyncStream<EasyBLEEvent>.Continuation] = [:]
+    @ObservationIgnored private var setupTimeout: Task<Void, Never>?
+    @ObservationIgnored private var resultTimeout: Task<Void, Never>?
+
+    public init() {
+        parser.onMessage = { [weak self] rawType, data in
+            self?.dispatch(.wireMessage(rawType: rawType, data: data))
         }
         parser.onChunk = { [weak self] in
-            self?.enqueue(EasyBLEProtocol.ackFrame)
+            self?.dispatch(.wireChunkReceived)
         }
         parser.onResult = { [weak self] status in
-            self?.receivedResult(status)
+            self?.dispatch(.wireResult(status))
         }
         parser.onAck = { [weak self] in
-            self?.receivedAck()
+            self?.dispatch(.wireAck)
         }
         parser.onChannelHeader = { [weak self] descriptor in
-            self?.channelOffered(descriptor)
+            self?.dispatch(.wireChannelOffer(descriptor))
         }
         parser.onChannelEvent = { [weak self] event in
-            self?.receivedChannelEvent(event)
+            self?.dispatch(.wireChannelEvent(event))
         }
         parser.onError = { [weak self] in
-            self?.fail("parser error")
+            self?.dispatch(.wireError)
         }
+
+        transport.onInput = { [weak self] input in
+            self?.dispatch(input)
+        }
+        transport.onReceiveBytes = { [weak self] data in
+            self?.parser.append(data)
+        }
+
         session.activate(on: .main) { [weak self] event in
             self?.handleSessionEvent(event)
+        }
+    }
+
+    public var events: AsyncStream<EasyBLEEvent> {
+        AsyncStream(bufferingPolicy: .bufferingNewest(64)) { continuation in
+            let id = UUID()
+            eventContinuations[id] = continuation
+            continuation.onTermination = { [weak self] _ in
+                Task { @MainActor in
+                    self?.eventContinuations[id] = nil
+                }
+            }
         }
     }
 
@@ -65,7 +77,7 @@ public final class EasyBLE: NSObject, CBCentralManagerDelegate, CBPeripheralDele
         let descriptor = ASDiscoveryDescriptor()
         descriptor.bluetoothServiceUUID = CBUUID(string: EasyBLEProtocol.serviceUUID)
         try await session.showPicker(for: [
-            ASPickerDisplayItem(name: name, productImage: image, descriptor: descriptor)
+            ASPickerDisplayItem(name: name, productImage: image, descriptor: descriptor),
         ])
         easyBLELog.info("pair picker finished")
     }
@@ -79,222 +91,27 @@ public final class EasyBLE: NSObject, CBCentralManagerDelegate, CBPeripheralDele
         try await session.removeAccessory(accessory)
     }
 
-    @discardableResult
-    public func sendText(_ text: String) -> Bool {
-        send(.text, data: Data(text.utf8))
-    }
-
-    @discardableResult
-    public func sendImage(_ data: Data) -> Bool {
-        send(.image, data: data)
-    }
-
-    @discardableResult
-    public func send(_ type: EasyBLEMessageType, data: Data) -> Bool {
-        let typeName = type == .image ? "image" : "text"
-        guard sessionReady else {
-            easyBLELog.error("send rejected type=\(typeName, privacy: .public) bytes=\(data.count) reason=not-connected")
-            return false
-        }
-        guard !awaitingResult else {
-            easyBLELog.error("send rejected type=\(typeName, privacy: .public) bytes=\(data.count) reason=already-sending")
-            return false
-        }
-        guard !data.isEmpty else {
-            easyBLELog.error("send rejected type=\(typeName, privacy: .public) reason=empty")
-            return false
-        }
-        guard data.count <= EasyBLEProtocol.maxMessageSize else {
-            easyBLELog.error("send rejected type=\(typeName, privacy: .public) bytes=\(data.count) reason=too-large max=\(EasyBLEProtocol.maxMessageSize)")
-            return false
-        }
-        easyBLELog.info("send start type=\(typeName, privacy: .public) bytes=\(data.count) writeWithoutResponse=\(self.phoneToDevice?.properties.contains(.writeWithoutResponse) == true)")
-        awaitingResult = true
-        txPayload = data
-        txType = type
-        txOffset = 0
-        enqueueNextFrame()
-        return true
-    }
-
-    public var isConnected: Bool { sessionReady }
-
-    public var isSending: Bool { awaitingResult }
-
-    public func onReceive(_ handler: @escaping (EasyBLEMessage) -> Void) {
-        receiveHandler = handler
-    }
-
-    public func onConnect(_ handler: @escaping () -> Void) {
-        connectHandler = handler
-    }
-
-    public func onDisconnect(_ handler: @escaping () -> Void) {
-        disconnectHandler = handler
-    }
-
-    public func onSendResult(_ handler: @escaping (Bool) -> Void) {
-        sendResultHandler = handler
-    }
-
-    public func onChannelOpen(_ handler: @escaping (EasyBLEIncomingChannel) -> Void) {
-        channelOpenHandler = handler
-    }
-
-    @discardableResult
-    public func requestChannel() -> Bool {
-        guard sessionReady else {
-            easyBLELog.error("requestChannel rejected reason=not-connected")
-            return false
-        }
-        guard channel == nil else {
-            easyBLELog.error("requestChannel rejected reason=channel-open")
-            return false
-        }
-        enqueue(EasyBLEProtocol.controlFrame(true))
-        return true
-    }
-
-    public func centralManager(_ central: CBCentralManager, willRestoreState dict: [String: Any]) {
-        peripheral = (dict[CBCentralManagerRestoredStatePeripheralsKey] as? [CBPeripheral])?.first
-        peripheral?.delegate = self
-    }
-
-    public func centralManagerDidUpdateState(_ central: CBCentralManager) {
-        easyBLELog.info("central state=\(central.state.rawValue)")
-        guard central.state == .poweredOn else { return }
-        reconnect()
-    }
-
-    public func centralManager(_ central: CBCentralManager, didConnect peripheral: CBPeripheral) {
-        easyBLELog.info("didConnect \(peripheral.identifier.uuidString, privacy: .public)")
-        parser.reset()
-        peripheral.delegate = self
-        armSetupTimeout()
-        peripheral.discoverServices([CBUUID(string: EasyBLEProtocol.serviceUUID)])
-    }
-
-    public func centralManager(
-        _ central: CBCentralManager,
-        didDisconnectPeripheral peripheral: CBPeripheral,
-        timestamp: CFAbsoluteTime,
-        isReconnecting: Bool,
-        error: Error?
-    ) {
-        easyBLELog.error("didDisconnect reconnecting=\(isReconnecting) error=\(error?.localizedDescription ?? "none", privacy: .public)")
-        resetLink()
-        if !isReconnecting {
-            reconnect()
+    public func send(_ data: Data, type: EasyBLEMessageType = .binary) async throws {
+        let id = UUID()
+        try await withCheckedThrowingContinuation { continuation in
+            sendContinuations[id] = continuation
+            dispatch(.enqueueSend(id: id, type: type, data: data))
         }
     }
 
-    public func peripheral(_ peripheral: CBPeripheral, didDiscoverServices error: Error?) {
-        if let error {
-            easyBLELog.error("discoverServices \(error.localizedDescription, privacy: .public)")
-        }
-        guard error == nil,
-              let service = peripheral.services?.first(where: {
-                  $0.uuid == CBUUID(string: EasyBLEProtocol.serviceUUID)
-              }) else {
-            easyBLELog.error("EasyBLE service missing")
-            return
-        }
-        peripheral.discoverCharacteristics(
-            [
-                CBUUID(string: EasyBLEProtocol.deviceToPhoneUUID),
-                CBUUID(string: EasyBLEProtocol.phoneToDeviceUUID),
-            ],
-            for: service
-        )
+    public func sendText(_ text: String) async throws {
+        try await send(Data(text.utf8), type: .text)
     }
 
-    public func peripheral(
-        _ peripheral: CBPeripheral,
-        didDiscoverCharacteristicsFor service: CBService,
-        error: Error?
-    ) {
-        if let error {
-            easyBLELog.error("discoverCharacteristics \(error.localizedDescription, privacy: .public)")
-        }
-        guard error == nil, let characteristics = service.characteristics else { return }
-        let deviceToPhoneUUID = CBUUID(string: EasyBLEProtocol.deviceToPhoneUUID)
-        let phoneToDeviceUUID = CBUUID(string: EasyBLEProtocol.phoneToDeviceUUID)
-        guard let deviceToPhone = characteristics.first(where: { $0.uuid == deviceToPhoneUUID }),
-              let phoneToDevice = characteristics.first(where: { $0.uuid == phoneToDeviceUUID }) else {
-            easyBLELog.error("EasyBLE characteristics missing found=\(characteristics.map(\.uuid.uuidString).joined(separator: ","), privacy: .public)")
-            return
-        }
-        self.deviceToPhone = deviceToPhone
-        self.phoneToDevice = phoneToDevice
-        if deviceToPhone.properties.contains(.read) {
-            awaitingEncryptionCheck = true
-            peripheral.readValue(for: deviceToPhone)
-        } else {
-            peripheral.setNotifyValue(true, for: deviceToPhone)
-        }
+    public func sendImage(_ data: Data) async throws {
+        try await send(data, type: .image)
     }
 
-    public func peripheral(
-        _ peripheral: CBPeripheral,
-        didUpdateNotificationStateFor characteristic: CBCharacteristic,
-        error: Error?
-    ) {
-        if let error {
-            fail("notify \(error.localizedDescription)")
-            return
+    public func requestChannel() throws {
+        guard isConnected else {
+            throw EasyBLEError.notConnected
         }
-        guard characteristic.uuid == CBUUID(string: EasyBLEProtocol.deviceToPhoneUUID) else { return }
-        if characteristic.isNotifying {
-            guard !sessionReady else { return }
-            easyBLELog.info("session ready mtu=\(peripheral.maximumWriteValueLength(for: .withoutResponse))")
-            setupTimeout?.cancel()
-            sessionReady = true
-            connectHandler?()
-        } else if sessionReady {
-            fail("notifications stopped")
-        }
-    }
-
-    public func peripheral(
-        _ peripheral: CBPeripheral,
-        didUpdateValueFor characteristic: CBCharacteristic,
-        error: Error?
-    ) {
-        guard characteristic.uuid == CBUUID(string: EasyBLEProtocol.deviceToPhoneUUID) else { return }
-        if awaitingEncryptionCheck {
-            awaitingEncryptionCheck = false
-            if let error {
-                fail("security \(error.localizedDescription)")
-                return
-            }
-            peripheral.setNotifyValue(true, for: characteristic)
-            return
-        }
-        if let error {
-            fail("updateValue \(error.localizedDescription)")
-            return
-        }
-        guard let value = characteristic.value, !value.isEmpty else { return }
-        easyBLELog.info("rx \(value.count) bytes")
-        parser.append(value)
-    }
-
-    public func peripheral(
-        _ peripheral: CBPeripheral,
-        didWriteValueFor characteristic: CBCharacteristic,
-        error: Error?
-    ) {
-        guard characteristic.uuid == CBUUID(string: EasyBLEProtocol.phoneToDeviceUUID) else { return }
-        writeInFlight = false
-        if let error {
-            fail("write \(error.localizedDescription)")
-            return
-        }
-        pumpWrites()
-    }
-
-    public func peripheralIsReady(toSendWriteWithoutResponse peripheral: CBPeripheral) {
-        pumpWrites()
+        dispatch(.requestChannel)
     }
 
     private func handleSessionEvent(_ event: ASAccessoryEvent) {
@@ -311,49 +128,171 @@ public final class EasyBLE: NSObject, CBCentralManagerDelegate, CBPeripheralDele
             use(accessory)
         case .accessoryRemoved:
             accessory = nil
-            central = nil
-            peripheral = nil
-            resetLink()
+            dispatch(.accessoryRemoved)
+            transport.teardown()
         default:
             break
         }
     }
 
     private func use(_ accessory: ASAccessory) {
-        easyBLELog.info("use accessory \(accessory.bluetoothIdentifier?.uuidString ?? "nil", privacy: .public)")
         self.accessory = accessory
-        if central == nil {
-            central = CBCentralManager(
-                delegate: self,
-                queue: .main,
-                options: [CBCentralManagerOptionRestoreIdentifierKey: EasyBLEProtocol.restoreIdentifier]
-            )
-        } else if central?.state == .poweredOn {
-            reconnect()
+        guard let id = accessory.bluetoothIdentifier else {
+            easyBLELog.info("use accessory without bluetoothIdentifier")
+            return
+        }
+        easyBLELog.info("use accessory \(id.uuidString, privacy: .public)")
+        transport.ensureStarted()
+        dispatch(.accessoryAvailable(id))
+    }
+
+    private func dispatch(_ input: LinkInput) {
+        let effects = LinkStateMachine.reduce(state: &machine, input: input)
+        if state != machine.connection {
+            state = machine.connection
+        }
+        if isSending != machine.isSending {
+            isSending = machine.isSending
+        }
+        if !machine.hasActiveChannel, activeChannel != nil {
+            activeChannel = nil
+        }
+        for effect in effects {
+            run(effect)
         }
     }
 
-    private func reconnect() {
-        guard let central else {
-            easyBLELog.info("reconnect skipped no central")
-            return
+    private func run(_ effect: LinkEffect) {
+        switch effect {
+        case .connect(let id):
+            transport.connect(id)
+
+        case .disconnect:
+            transport.disconnect()
+
+        case .write(let frame):
+            transport.write(frame)
+
+        case .resetParser:
+            parser.reset()
+
+        case .setTimer(let kind, let seconds):
+            setTimer(kind, seconds: seconds)
+
+        case .resolveSend(let id, let error):
+            guard let continuation = sendContinuations.removeValue(forKey: id) else { return }
+            if let error {
+                continuation.resume(throwing: error)
+            } else {
+                continuation.resume()
+            }
+
+        case .emitConnected:
+            emit(.connected)
+
+        case .emitDisconnected:
+            emit(.disconnected)
+
+        case .emitMessage(let message):
+            easyBLELog.debug("message type=\(message.type.rawValue) bytes=\(message.data.count)")
+            emit(.message(message))
+
+        case .openChannel(let descriptor):
+            let channel = EasyBLEIncomingChannel(descriptor: descriptor) { [weak self] channel, enabled in
+                guard let self, channel === self.activeChannel else { return }
+                self.dispatch(.channelControl(enabled: enabled))
+            }
+            activeChannel = channel
+            easyBLELog.info("channel offered descriptor=\(descriptor.count) bytes")
+            emit(.channelOpened(channel))
+
+        case .deliverChannelEvent(let event):
+            activeChannel?.deliver(event)
+
+        case .endChannel:
+            let channel = activeChannel
+            activeChannel = nil
+            channel?.end()
         }
-        guard let id = accessory?.bluetoothIdentifier else {
-            easyBLELog.info("reconnect skipped no accessory id")
-            return
+    }
+
+    private func emit(_ event: EasyBLEEvent) {
+        for continuation in eventContinuations.values {
+            continuation.yield(event)
         }
+    }
+
+    private func setTimer(_ kind: LinkTimer, seconds: TimeInterval?) {
+        switch kind {
+        case .setup:
+            setupTimeout?.cancel()
+            setupTimeout = nil
+            guard let seconds else { return }
+            setupTimeout = Task { [weak self] in
+                try? await Task.sleep(for: .seconds(seconds))
+                guard !Task.isCancelled else { return }
+                easyBLELog.error("setup timeout after \(seconds)s")
+                self?.dispatch(.timerFired(.setup))
+            }
+
+        case .result:
+            resultTimeout?.cancel()
+            resultTimeout = nil
+            guard let seconds else { return }
+            resultTimeout = Task { [weak self] in
+                try? await Task.sleep(for: .seconds(seconds))
+                guard !Task.isCancelled else { return }
+                easyBLELog.error("result timeout after \(seconds)s")
+                self?.dispatch(.timerFired(.result))
+            }
+        }
+    }
+}
+
+private final class BLETransport: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
+    var onInput: ((LinkInput) -> Void)?
+    var onReceiveBytes: ((Data) -> Void)?
+
+    private var central: CBCentralManager?
+    private var peripheral: CBPeripheral?
+    private var deviceToPhone: CBCharacteristic?
+    private var phoneToDevice: CBCharacteristic?
+    private var outgoing = Data()
+    private var awaitingEncryptionCheck = false
+    private var writeInFlight = false
+
+    func ensureStarted() {
+        guard central == nil else { return }
+        central = CBCentralManager(
+            delegate: self,
+            queue: .main,
+            options: [CBCentralManagerOptionRestoreIdentifierKey: EasyBLEProtocol.restoreIdentifier]
+        )
+    }
+
+    func teardown() {
+        disconnect()
+        central = nil
+        peripheral = nil
+    }
+
+    func connect(_ id: UUID) {
+        ensureStarted()
+        guard let central, central.state == .poweredOn else { return }
         guard let peripheral = central.retrievePeripherals(withIdentifiers: [id]).first ?? self.peripheral else {
-            easyBLELog.error("reconnect no peripheral for \(id.uuidString, privacy: .public)")
+            easyBLELog.error("connect no peripheral for \(id.uuidString, privacy: .public)")
             return
         }
         self.peripheral = peripheral
         peripheral.delegate = self
         if peripheral.state == .connected {
-            if sessionReady {
+            if deviceToPhone?.isNotifying == true {
+                onInput?(.transportReady)
                 return
             }
-            easyBLELog.info("dropping stale link \(id.uuidString, privacy: .public)")
-            central.cancelPeripheralConnection(peripheral)
+            easyBLELog.info("adopting connected peripheral \(id.uuidString, privacy: .public)")
+            onInput?(.transportConnected)
+            peripheral.discoverServices([CBUUID(string: EasyBLEProtocol.serviceUUID)])
             return
         }
         easyBLELog.info("connect \(id.uuidString, privacy: .public) state=\(peripheral.state.rawValue)")
@@ -362,118 +301,177 @@ public final class EasyBLE: NSObject, CBCentralManagerDelegate, CBPeripheralDele
         ])
     }
 
-    private func received(type: UInt8, data: Data) {
-        guard let type = EasyBLEMessageType(rawValue: type) else {
-            fail("unknown message type \(type)")
-            return
-        }
-        let typeName = type == .image ? "image" : "text"
-        let preview = String(data: data, encoding: .utf8) ?? "\(data.count) bytes"
-        easyBLELog.info("message \(typeName, privacy: .public) \(preview, privacy: .public)")
-        enqueue(EasyBLEProtocol.resultFrame(true))
-        receiveHandler?(EasyBLEMessage(type: type, data: data))
-    }
-
-    private func channelOffered(_ descriptor: Data) {
-        channel?.end()
-        let opened = EasyBLEIncomingChannel(descriptor: descriptor) { [weak self] channel, enabled in
-            self?.sendChannelControl(enabled, for: channel)
-        }
-        channel = opened
-        easyBLELog.info("channel offered descriptor=\(descriptor.count) bytes handler=\(self.channelOpenHandler != nil)")
-        channelOpenHandler?(opened)
-    }
-
-    private func receivedChannelEvent(_ event: EasyBLEChannelEvent) {
-        guard let channel else {
-            easyBLELog.error("channel event without offer")
-            return
-        }
-        channel.deliver(event)
-        if case .ended = event {
-            easyBLELog.info("channel ended by device, acknowledged")
-            self.channel = nil
+    func disconnect() {
+        clearGattState()
+        if let peripheral {
+            central?.cancelPeripheralConnection(peripheral)
         }
     }
 
-    private func sendChannelControl(_ enabled: Bool, for channel: EasyBLEIncomingChannel) {
-        guard channel === self.channel else { return }
-        guard sessionReady else {
-            easyBLELog.error("channel control dropped enabled=\(enabled) reason=not-connected")
-            return
-        }
-        easyBLELog.info("channel control enabled=\(enabled)")
-        enqueue(EasyBLEProtocol.controlFrame(enabled))
-        if !enabled {
-            self.channel = nil
-        }
-    }
-
-    private func enqueue(_ frame: Data) {
+    func write(_ frame: Data) {
         outgoing.append(frame)
         pumpWrites()
     }
 
-    private func receivedAck() {
-        guard awaitingChunkAck else {
-            fail("unexpected ack offset=\(txOffset)")
-            return
-        }
-        awaitingChunkAck = false
-        enqueueNextFrame()
+    func centralManager(_ central: CBCentralManager, willRestoreState dict: [String: Any]) {
+        peripheral = (dict[CBCentralManagerRestoredStatePeripheralsKey] as? [CBPeripheral])?.first
+        peripheral?.delegate = self
     }
 
-    private func receivedResult(_ status: UInt8) {
-        easyBLELog.info("result status=\(status) awaiting=\(self.awaitingResult) remaining=\(self.txPayload?.count ?? 0)")
-        guard awaitingResult, status <= 1 else {
-            fail("unexpected result status=\(status) awaiting=\(awaitingResult)")
-            return
-        }
-        if status == 1, txPayload != nil {
-            fail("device nack with \(txPayload?.count ?? 0) bytes remaining")
-            return
-        }
-        finishSend(status == 1)
+    func centralManagerDidUpdateState(_ central: CBCentralManager) {
+        easyBLELog.info("central state=\(central.state.rawValue)")
+        onInput?(.bluetoothStateChanged(poweredOn: central.state == .poweredOn))
     }
 
-    private func finishSend(_ success: Bool) {
-        easyBLELog.info("send finished success=\(success)")
-        awaitingResult = false
-        awaitingChunkAck = false
-        resultTimeout?.cancel()
-        txPayload = nil
-        txOffset = 0
-        sendResultHandler?(success)
+    func centralManager(_ central: CBCentralManager, didConnect peripheral: CBPeripheral) {
+        easyBLELog.info("didConnect \(peripheral.identifier.uuidString, privacy: .public)")
+        self.peripheral = peripheral
+        peripheral.delegate = self
+        clearGattState()
+        onInput?(.transportConnected)
+        peripheral.discoverServices([CBUUID(string: EasyBLEProtocol.serviceUUID)])
     }
 
-    private func enqueueNextFrame() {
-        guard let payload = txPayload else { return }
-        let frame = EasyBLEProtocol.frame(type: txType, payload: payload, offset: txOffset)
-        let offset = txOffset
-        txOffset += min(EasyBLEProtocol.chunkPayloadSize, payload.count - txOffset)
-        easyBLELog.info("frame type=\(self.txType.rawValue) offset=\(offset)/\(payload.count) frame=\(frame.count)")
-        if txOffset == payload.count {
-            txPayload = nil
+    func centralManager(
+        _ central: CBCentralManager,
+        didDisconnectPeripheral peripheral: CBPeripheral,
+        timestamp: CFAbsoluteTime,
+        isReconnecting: Bool,
+        error: Error?
+    ) {
+        easyBLELog.error("didDisconnect reconnecting=\(isReconnecting) error=\(error?.localizedDescription ?? "none", privacy: .public)")
+        clearGattState()
+        onInput?(.transportDisconnected(isReconnecting: isReconnecting))
+    }
+
+    func peripheral(_ peripheral: CBPeripheral, didDiscoverServices error: Error?) {
+        if let error {
+            easyBLELog.error("discoverServices \(error.localizedDescription, privacy: .public)")
+            onInput?(.transportFailed("discoverServices"))
+            return
+        }
+        guard let service = peripheral.services?.first(where: {
+            $0.uuid == CBUUID(string: EasyBLEProtocol.serviceUUID)
+        }) else {
+            easyBLELog.error("EasyBLE service missing")
+            onInput?(.transportFailed("service missing"))
+            return
+        }
+        peripheral.discoverCharacteristics(
+            [
+                CBUUID(string: EasyBLEProtocol.deviceToPhoneUUID),
+                CBUUID(string: EasyBLEProtocol.phoneToDeviceUUID),
+            ],
+            for: service
+        )
+    }
+
+    func peripheral(
+        _ peripheral: CBPeripheral,
+        didDiscoverCharacteristicsFor service: CBService,
+        error: Error?
+    ) {
+        if let error {
+            easyBLELog.error("discoverCharacteristics \(error.localizedDescription, privacy: .public)")
+            onInput?(.transportFailed("discoverCharacteristics"))
+            return
+        }
+        guard let characteristics = service.characteristics else { return }
+        let deviceToPhoneUUID = CBUUID(string: EasyBLEProtocol.deviceToPhoneUUID)
+        let phoneToDeviceUUID = CBUUID(string: EasyBLEProtocol.phoneToDeviceUUID)
+        guard let deviceToPhone = characteristics.first(where: { $0.uuid == deviceToPhoneUUID }),
+              let phoneToDevice = characteristics.first(where: { $0.uuid == phoneToDeviceUUID }) else {
+            easyBLELog.error("EasyBLE characteristics missing")
+            onInput?(.transportFailed("characteristics missing"))
+            return
+        }
+        self.deviceToPhone = deviceToPhone
+        self.phoneToDevice = phoneToDevice
+        if deviceToPhone.properties.contains(.read) {
+            awaitingEncryptionCheck = true
+            peripheral.readValue(for: deviceToPhone)
         } else {
-            awaitingChunkAck = true
+            peripheral.setNotifyValue(true, for: deviceToPhone)
         }
-        armResultTimeout()
-        enqueue(frame)
+    }
+
+    func peripheral(
+        _ peripheral: CBPeripheral,
+        didUpdateNotificationStateFor characteristic: CBCharacteristic,
+        error: Error?
+    ) {
+        if let error {
+            easyBLELog.error("notify \(error.localizedDescription, privacy: .public)")
+            onInput?(.transportFailed("notify"))
+            return
+        }
+        guard characteristic.uuid == CBUUID(string: EasyBLEProtocol.deviceToPhoneUUID) else { return }
+        if characteristic.isNotifying {
+            easyBLELog.info("session ready mtu=\(peripheral.maximumWriteValueLength(for: .withoutResponse))")
+            onInput?(.transportReady)
+        } else {
+            easyBLELog.error("notifications stopped")
+            onInput?(.transportFailed("notifications stopped"))
+        }
+    }
+
+    func peripheral(
+        _ peripheral: CBPeripheral,
+        didUpdateValueFor characteristic: CBCharacteristic,
+        error: Error?
+    ) {
+        guard characteristic.uuid == CBUUID(string: EasyBLEProtocol.deviceToPhoneUUID) else { return }
+        if awaitingEncryptionCheck {
+            awaitingEncryptionCheck = false
+            if let error {
+                easyBLELog.error("security \(error.localizedDescription, privacy: .public)")
+                onInput?(.transportFailed("security"))
+                return
+            }
+            peripheral.setNotifyValue(true, for: characteristic)
+            return
+        }
+        if let error {
+            easyBLELog.error("updateValue \(error.localizedDescription, privacy: .public)")
+            onInput?(.transportFailed("updateValue"))
+            return
+        }
+        guard let value = characteristic.value, !value.isEmpty else { return }
+        easyBLELog.debug("rx \(value.count) bytes")
+        onReceiveBytes?(value)
+    }
+
+    func peripheral(
+        _ peripheral: CBPeripheral,
+        didWriteValueFor characteristic: CBCharacteristic,
+        error: Error?
+    ) {
+        guard characteristic.uuid == CBUUID(string: EasyBLEProtocol.phoneToDeviceUUID) else { return }
+        writeInFlight = false
+        if let error {
+            easyBLELog.error("write \(error.localizedDescription, privacy: .public)")
+            onInput?(.transportFailed("write"))
+            return
+        }
+        pumpWrites()
+    }
+
+    func peripheralIsReady(toSendWriteWithoutResponse peripheral: CBPeripheral) {
+        pumpWrites()
     }
 
     private func pumpWrites() {
-        guard let peripheral, let phoneToDevice else {
-            easyBLELog.error("pumpWrites blocked peripheral=\(self.peripheral != nil) characteristic=\(self.phoneToDevice != nil) outgoing=\(self.outgoing.count)")
-            return
-        }
-        let canWriteWithoutResponse = phoneToDevice.properties.contains(.writeWithoutResponse)
+        guard let peripheral, let phoneToDevice else { return }
+        let useWithoutResponse = phoneToDevice.properties.contains(.writeWithoutResponse)
 
         while !outgoing.isEmpty {
-            let writeType: CBCharacteristicWriteType
-            if canWriteWithoutResponse && peripheral.canSendWriteWithoutResponse {
-                writeType = .withoutResponse
-            } else if writeInFlight {
+            if writeInFlight {
                 return
+            }
+            let writeType: CBCharacteristicWriteType
+            if useWithoutResponse {
+                guard peripheral.canSendWriteWithoutResponse else { return }
+                writeType = .withoutResponse
             } else {
                 writeType = .withResponse
             }
@@ -488,56 +486,12 @@ public final class EasyBLE: NSObject, CBCentralManagerDelegate, CBPeripheralDele
         }
     }
 
-    private func armResultTimeout() {
-        resultTimeout?.cancel()
-        resultTimeout = Task { [weak self] in
-            try? await Task.sleep(for: .seconds(EasyBLEProtocol.resultTimeout))
-            guard !Task.isCancelled else { return }
-            self?.fail("result timeout after \(EasyBLEProtocol.resultTimeout)s")
-        }
-    }
-
-    private func armSetupTimeout() {
-        setupTimeout?.cancel()
-        setupTimeout = Task { [weak self] in
-            try? await Task.sleep(for: .seconds(EasyBLEProtocol.setupTimeout))
-            guard !Task.isCancelled else { return }
-            self?.fail("setup timeout after \(EasyBLEProtocol.setupTimeout)s")
-        }
-    }
-
-    private func fail(_ reason: String) {
-        easyBLELog.error("fail \(reason, privacy: .public) connected=\(self.sessionReady) sending=\(self.awaitingResult) offset=\(self.txOffset) outgoing=\(self.outgoing.count)")
-        resetLink()
-        if let peripheral {
-            central?.cancelPeripheralConnection(peripheral)
-        }
-    }
-
-    private func resetLink() {
-        let wasConnected = sessionReady
-        let sendUnresolved = awaitingResult
-        sessionReady = false
-        awaitingResult = false
-        awaitingChunkAck = false
-        resultTimeout?.cancel()
-        setupTimeout?.cancel()
-        parser.reset()
-        channel?.end()
-        channel = nil
+    private func clearGattState() {
         deviceToPhone = nil
         phoneToDevice = nil
         outgoing.removeAll()
-        txPayload = nil
-        txOffset = 0
         awaitingEncryptionCheck = false
         writeInFlight = false
-        if sendUnresolved {
-            sendResultHandler?(false)
-        }
-        if wasConnected {
-            disconnectHandler?()
-        }
     }
 }
 #endif
