@@ -120,6 +120,7 @@ private final class HardwareRunner: NSObject, CBCentralManagerDelegate, CBPeriph
     private var acceptResultBeforeDisconnect = false
 
     private var resubscribeAction = false
+    private var awaitingEncryptionCheck = false
     private var suiteStarted = false
 
     override init() {
@@ -243,6 +244,7 @@ private final class HardwareRunner: NSObject, CBCentralManagerDelegate, CBPeriph
         self.peripheral = nil
         deviceToPhone = nil
         phoneToDevice = nil
+        awaitingEncryptionCheck = false
         parser.reset()
         writeQueue.removeAll()
         writeCompletion = nil
@@ -302,8 +304,14 @@ private final class HardwareRunner: NSObject, CBCentralManagerDelegate, CBPeriph
 
         // The ESP32 must not report an EasyBLE connection until this subscription.
         let delay: TimeInterval = suiteStarted ? 0.05 : 1.0
-        DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
-            peripheral.setNotifyValue(true, for: deviceToPhone)
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+            guard let self else { return }
+            if deviceToPhone.properties.contains(.read) {
+                self.awaitingEncryptionCheck = true
+                peripheral.readValue(for: deviceToPhone)
+            } else {
+                peripheral.setNotifyValue(true, for: deviceToPhone)
+            }
         }
     }
 
@@ -340,8 +348,14 @@ private final class HardwareRunner: NSObject, CBCentralManagerDelegate, CBPeriph
         didUpdateValueFor characteristic: CBCharacteristic,
         error: Error?
     ) {
-        if let error { fail("notification failed: \(error)"); return }
         guard characteristic.uuid == deviceToPhoneUUID else { return }
+        if awaitingEncryptionCheck {
+            awaitingEncryptionCheck = false
+            if let error { fail("security failed: \(error)"); return }
+            peripheral.setNotifyValue(true, for: characteristic)
+            return
+        }
+        if let error { fail("notification failed: \(error)"); return }
         guard let value = characteristic.value else { return }
         actionNotificationBytes += value.count
         actionNotificationCount += 1

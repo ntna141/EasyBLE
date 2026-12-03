@@ -22,6 +22,8 @@ send	KEYWORD2
 sendText	KEYWORD2
 isSending	KEYWORD2
 isConnected	KEYWORD2
+setLowPower	KEYWORD2
+clearBonds	KEYWORD2
 open	KEYWORD2
 write	KEYWORD2
 close	KEYWORD2

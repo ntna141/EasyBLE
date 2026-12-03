@@ -29,6 +29,7 @@ public final class EasyBLE: NSObject, CBCentralManagerDelegate, CBPeripheralDele
     private var awaitingChunkAck = false
     private var resultTimeout: Task<Void, Never>?
     private var setupTimeout: Task<Void, Never>?
+    private var awaitingEncryptionCheck = false
     private var writeInFlight = false
 
     public override init() {
@@ -225,7 +226,12 @@ public final class EasyBLE: NSObject, CBCentralManagerDelegate, CBPeripheralDele
         }
         self.deviceToPhone = deviceToPhone
         self.phoneToDevice = phoneToDevice
-        peripheral.setNotifyValue(true, for: deviceToPhone)
+        if deviceToPhone.properties.contains(.read) {
+            awaitingEncryptionCheck = true
+            peripheral.readValue(for: deviceToPhone)
+        } else {
+            peripheral.setNotifyValue(true, for: deviceToPhone)
+        }
     }
 
     public func peripheral(
@@ -254,11 +260,20 @@ public final class EasyBLE: NSObject, CBCentralManagerDelegate, CBPeripheralDele
         didUpdateValueFor characteristic: CBCharacteristic,
         error: Error?
     ) {
+        guard characteristic.uuid == CBUUID(string: EasyBLEProtocol.deviceToPhoneUUID) else { return }
+        if awaitingEncryptionCheck {
+            awaitingEncryptionCheck = false
+            if let error {
+                fail("security \(error.localizedDescription)")
+                return
+            }
+            peripheral.setNotifyValue(true, for: characteristic)
+            return
+        }
         if let error {
             fail("updateValue \(error.localizedDescription)")
             return
         }
-        guard characteristic.uuid == CBUUID(string: EasyBLEProtocol.deviceToPhoneUUID) else { return }
         guard let value = characteristic.value, !value.isEmpty else { return }
         easyBLELog.info("rx \(value.count) bytes")
         parser.append(value)
@@ -515,6 +530,7 @@ public final class EasyBLE: NSObject, CBCentralManagerDelegate, CBPeripheralDele
         outgoing.removeAll()
         txPayload = nil
         txOffset = 0
+        awaitingEncryptionCheck = false
         writeInFlight = false
         if sendUnresolved {
             sendResultHandler?(false)

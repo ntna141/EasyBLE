@@ -267,6 +267,13 @@ void EasyBLEClass::setLowPower(bool enabled) {
   EasyBLEBackend::setLowPower(enabled);
 }
 
+bool EasyBLEClass::clearBonds() {
+  if (!_started) {
+    return false;
+  }
+  return EasyBLEBackend::clearBonds();
+}
+
 void EasyBLEClass::processIncoming(const uint8_t* data, size_t length) {
   size_t offset = 0;
   while (offset < length && _connected && !_failed) {

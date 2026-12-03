@@ -10,6 +10,7 @@ struct EasyBLEBackend {
   static void poll();
   static void disconnect();
   static void setLowPower(bool enabled);
+  static bool clearBonds();
   static bool ready();
   static bool rxInvalid();
 

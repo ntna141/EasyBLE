@@ -61,6 +61,7 @@ public:
   bool isSending() const;
   bool isConnected() const;
   void setLowPower(bool enabled);
+  bool clearBonds();
 
 private:
   friend struct EasyBLEBackend;

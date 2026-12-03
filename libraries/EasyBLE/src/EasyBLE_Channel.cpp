@@ -29,11 +29,16 @@ bool EasyBLEChannel::open(const uint8_t* descriptor, size_t length,
     return false;
   }
 
+  const size_t gapCapacity = ringSize / DataMaxPayload + 16;
   _ring = EasyBLEClass::allocateBuffer(ringSize);
-  if (_ring == nullptr) {
+  _gaps = reinterpret_cast<Gap*>(
+      EasyBLEClass::allocateBuffer(gapCapacity * sizeof(Gap)));
+  if (_ring == nullptr || _gaps == nullptr) {
+    releaseRing();
     return false;
   }
   _ringCapacity = ringSize;
+  _gapCapacity = gapCapacity;
   _droppedTotal = 0;
 
   if (length != 0) {
@@ -52,12 +57,16 @@ size_t EasyBLEChannel::write(const uint8_t* data, size_t length) {
   }
   if (length > availableForWrite()) {
     _droppedTotal += length;
-    if (!_gapPending) {
-      _gapPending = true;
-      _gapPosition = _head;
-      _gapBytes = 0;
+    if (_gapCount != 0) {
+      const size_t last = (_gapHead + _gapCapacity - 1) % _gapCapacity;
+      if (_gaps[last].position == _head || _gapCount == _gapCapacity) {
+        _gaps[last].bytes += static_cast<uint32_t>(length);
+        return 0;
+      }
     }
-    _gapBytes += static_cast<uint32_t>(length);
+    _gaps[_gapHead] = {_head, static_cast<uint32_t>(length)};
+    _gapHead = (_gapHead + 1) % _gapCapacity;
+    ++_gapCount;
     return 0;
   }
   ringPut(data, length);
@@ -112,12 +121,16 @@ void EasyBLEChannel::ringGet(uint8_t* data, size_t length) {
 
 void EasyBLEChannel::releaseRing() {
   free(_ring);
+  free(_gaps);
   _ring = nullptr;
   _ringCapacity = 0;
   _head = 0;
   _tail = 0;
-  _gapPending = false;
-  _gapBytes = 0;
+  _gaps = nullptr;
+  _gapCapacity = 0;
+  _gapHead = 0;
+  _gapTail = 0;
+  _gapCount = 0;
 }
 
 void EasyBLEChannel::reset() {
@@ -220,19 +233,36 @@ void EasyBLEChannel::pump(size_t floor) {
   }
 
   uint8_t frame[DataMaxPayload];
-  while (ringUsed() != 0) {
+  while (ringUsed() != 0 || _gapCount != 0) {
     size_t take = ringUsed() < DataMaxPayload ? ringUsed() : DataMaxPayload;
     uint8_t flags = 0;
     size_t prefix = 0;
-    if (_gapPending) {
-      if (_gapPosition == _tail) {
+    uint16_t gapChunk = 0;
+    bool popGap = false;
+    if (_gapCount != 0) {
+      const Gap& gap = _gaps[_gapTail];
+      if (gap.position == _tail) {
         flags = DataFlagGap;
         prefix = GapPrefixSize;
-        if (take > DataMaxPayload - prefix) {
-          take = DataMaxPayload - prefix;
+        if (gap.bytes > UINT16_MAX) {
+          gapChunk = UINT16_MAX;
+          take = 0;
+        } else {
+          gapChunk = static_cast<uint16_t>(gap.bytes);
+          popGap = true;
+          if (take > DataMaxPayload - prefix) {
+            take = DataMaxPayload - prefix;
+          }
+          if (_gapCount > 1) {
+            const size_t next = (_gapTail + 1) % _gapCapacity;
+            const size_t untilNext = _gaps[next].position - _tail;
+            if (untilNext < take) {
+              take = untilNext;
+            }
+          }
         }
-      } else if (_gapPosition - _tail < take) {
-        take = _gapPosition - _tail;
+      } else if (gap.position - _tail < take) {
+        take = gap.position - _tail;
       }
     }
 
@@ -242,13 +272,17 @@ void EasyBLEChannel::pump(size_t floor) {
     }
 
     if (prefix != 0) {
-      _gapPending = false;
-      writeUint16(frame, _gapBytes > UINT16_MAX
-                             ? UINT16_MAX
-                             : static_cast<uint16_t>(_gapBytes));
-      _gapBytes = 0;
+      writeUint16(frame, gapChunk);
+      if (popGap) {
+        _gapTail = (_gapTail + 1) % _gapCapacity;
+        --_gapCount;
+      } else {
+        _gaps[_gapTail].bytes -= gapChunk;
+      }
     }
-    ringGet(frame + prefix, take);
+    if (take != 0) {
+      ringGet(frame + prefix, take);
+    }
     if (!emitFrame(flags, frame, prefix + take, floor)) {
       return;
     }

@@ -27,6 +27,11 @@ public:
 private:
   friend class EasyBLEClass;
 
+  struct Gap {
+    size_t position;
+    uint32_t bytes;
+  };
+
   enum class State : uint8_t {
     Closed,
     Offered,
@@ -57,9 +62,11 @@ private:
   size_t _ringCapacity = 0;
   size_t _head = 0;
   size_t _tail = 0;
-  bool _gapPending = false;
-  size_t _gapPosition = 0;
-  uint32_t _gapBytes = 0;
+  Gap* _gaps = nullptr;
+  size_t _gapCapacity = 0;
+  size_t _gapHead = 0;
+  size_t _gapTail = 0;
+  size_t _gapCount = 0;
   uint32_t _droppedTotal = 0;
   EnabledHandler _onEnabled = nullptr;
   RequestedHandler _onRequested = nullptr;
