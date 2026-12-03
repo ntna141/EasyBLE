@@ -18,13 +18,13 @@ constexpr size_t RxBufferSize = MaxChunkFrameSize + ControlRecordsSize;
 
 constexpr size_t ReadChunkSize = DataHeaderSize + DataMaxPayload;
 
-uint8_t* allocateMessage(size_t length) {
+}  // namespace
+
+uint8_t* EasyBLEClass::allocateBuffer(size_t length) {
   return static_cast<uint8_t*>(heap_caps_malloc_prefer(
       length, 2, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT,
       MALLOC_CAP_DEFAULT));
 }
-
-}  // namespace
 
 bool EasyBLEClass::begin(const char* deviceName, uint32_t maxMessageSize,
                          uint32_t startupBufferSize) {
@@ -65,7 +65,7 @@ void EasyBLEClass::end() {
 
 bool EasyBLEClass::allocateRxBuffer(size_t capacity) {
   free(_rxMessage);
-  _rxMessage = allocateMessage(capacity + 1);
+  _rxMessage = allocateBuffer(capacity + 1);
   _rxCapacity = _rxMessage == nullptr ? 0 : capacity;
   return _rxMessage != nullptr;
 }
@@ -186,7 +186,7 @@ bool EasyBLEClass::send(EasyBLEMessageType type, const uint8_t* data,
     return false;
   }
 
-  _txMessage = allocateMessage(length);
+  _txMessage = allocateBuffer(length);
   if (_txMessage == nullptr) {
     return false;
   }

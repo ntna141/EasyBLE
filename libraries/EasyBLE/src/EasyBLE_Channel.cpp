@@ -29,7 +29,7 @@ bool EasyBLEChannel::open(const uint8_t* descriptor, size_t length,
     return false;
   }
 
-  _ring = static_cast<uint8_t*>(malloc(ringSize));
+  _ring = EasyBLEClass::allocateBuffer(ringSize);
   if (_ring == nullptr) {
     return false;
   }

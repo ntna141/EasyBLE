@@ -85,6 +85,7 @@ private:
   void resetSend();
   void resetLink();
   void fail();
+  static uint8_t* allocateBuffer(size_t length);
   bool allocateRxBuffer(size_t capacity);
   bool ensureRxCapacity(size_t length);
   void shrinkRxBuffer();
